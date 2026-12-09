@@ -21,6 +21,7 @@ from ..event_data_sources.setup import initialize_event_source
 from ..models.parameters import Parameters
 from ..processing_pipelines.setup import initialize_processing_pipeline
 from ..utils.parameters import load_configuration_parameters
+from ..utils.timing import Timing
 from ..utils.protocols import (
     DataHandlerProtocol,
     DataSerializerProtocol,
@@ -117,6 +118,16 @@ def main(
             is_flag=True,
         ),
     ] = False,
+    timing: Annotated[
+        str | None,
+        typer.Option(
+            "--timing",
+            envvar="LCLSTREAMER_TIMING",
+            help="Write pipeline timing records (JSON lines) to this FILE, '-' "
+            "for stderr, or tcp://HOST:PORT/RUN to send them to the benchmark "
+            "collector.  Off by default.",
+        ),
+    ] = None,
 ) -> None:
     """
     An application that retrieves data from an event source, processes it, serializes
@@ -131,6 +142,7 @@ def main(
     # 1. Read and recover configuration parameters
     mpi_size: int = MPI.COMM_WORLD.Get_size()
     mpi_rank: int = MPI.COMM_WORLD.Get_rank()
+    timer: Timing = Timing(timing, mpi_rank)
 
     parameters: Parameters = load_configuration_parameters(filename=config)
 
@@ -168,17 +180,24 @@ def main(
 
     workflow >>= processing_pipeline
 
-    workflow = Source(workflow)
+    workflow = Source(timer.source(workflow))
     workflow >>= data_serializer
 
-    workflow = Source(workflow)
+    workflow = Source(timer.serialized(workflow))
     data_handler: DataHandlerProtocol
-    for data_handler in data_handlers:
-        workflow >>= tap(data_handler)
+    for i, data_handler in enumerate(data_handlers):
+        workflow >>= tap(timer.handler(data_handler, i))
 
     workflow >>= map(_data_counter)
 
-    for stat in workflow >> clock():
-        log_debug(f"[Rank {mpi_rank}] {stat}]")
+    status: str = "ok"
+    try:
+        for stat in workflow >> clock():
+            log_debug(f"[Rank {mpi_rank}] {stat}]")
+    except BaseException as e:
+        status = f"error:{type(e).__name__}"
+        raise
+    finally:
+        timer.finish(status)
 
     print(f"[Rank {mpi_rank}] Hello, I'm done now.  Have a most excellent day!")
